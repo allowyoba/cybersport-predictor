@@ -195,3 +195,51 @@ func TestSnapshotContendedWriterPreservesAttempts(t *testing.T) {
 		t.Fatal("snapshot did not drain", err)
 	}
 }
+
+func TestPartialSnapshotPreservesSettlementCutoff(t *testing.T) {
+	pool, ctx, m := normalizationFixture(t)
+	repo := pg.NewCompetitionRepository(pool)
+	start := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Hour)
+	m.ActualStartedAt, m.Status, m.Score, m.Maps = &start, competition.MatchFinished, &competition.MatchScore{First: 2}, nil
+	if _, err := repo.SaveMatch(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	var poll common.PollID
+	if err := pool.QueryRow(ctx, `INSERT INTO match_poll(id,chat_id,match_id,status,closes_at,telegram_message_id,bot_managed_deadline,first_team_id,second_team_id)
+ VALUES(gen_random_uuid(),-883,$1,'CLOSED',$2,42,true,$3,$4) RETURNING id`, m.ID.Value, m.ScheduledAt, m.FirstTeam.ID.Value, m.SecondTeam.ID.Value).Scan(&poll.Value); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO match_settlement(poll_id,result_hash,settled_at) VALUES($1,'original',now())`, poll.Value); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(want time.Time, changed bool) {
+		t.Helper()
+		rev, err := repo.BeginSnapshot(ctx, 0)
+		if err != nil || rev == 0 {
+			t.Fatal("snapshot claim", err)
+		}
+		batch, err := json.Marshal(map[string]any{"Version": 1, "Started": time.Now(), "Matches": []competition.Match{m}, "Events": []common.EventID{m.EventID}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = repo.PublishSnapshot(ctx, rev, batch); err != nil {
+			t.Fatal(err)
+		}
+		consumer := app.CompetitionSynchronization{Catalog: repo, Snapshots: repo, PollClosures: repo, Lock: pg.NewScheduledLock(pool), Clock: common.SystemUTCClock(),
+			Metrics: app.NewMetrics(prometheus.NewRegistry()), Log: slog.Default(), RunTx: func(ctx context.Context, fn func(context.Context) error) error { return pg.RunInTx(ctx, pool, fn) }}
+		consumer.ApplyPendingMatches(ctx)
+		var ok bool
+		err = pool.QueryRow(ctx, `SELECT m.actual_started_at=$2 AND m.first_score=2 AND m.second_score=0
+ AND s.needs_vote_recount=$3 AND EXISTS(SELECT FROM pending_match_settlement WHERE match_id=m.id)=$3
+ AND EXISTS(SELECT FROM match_snapshot WHERE payload IS NULL AND abandoned=0)
+ FROM match_poll p JOIN esport_match m ON m.id=p.match_id JOIN match_settlement s ON s.poll_id=p.id WHERE p.id=$1`, poll.Value, want, changed).Scan(&ok)
+		if err != nil || !ok {
+			t.Fatal("unexpected kickoff, score or recount", err)
+		}
+	}
+	m.ActualStartedAt = nil
+	apply(start, false)
+	corrected := start.Add(-time.Minute)
+	m.ActualStartedAt, m.Score = &corrected, nil
+	apply(corrected, true)
+}
