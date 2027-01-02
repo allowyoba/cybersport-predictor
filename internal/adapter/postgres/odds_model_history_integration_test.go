@@ -84,7 +84,23 @@ func TestOddsModelHistoryPreservesResultAvailabilityAndMarketOrientation(t *test
 	if err != nil || len(history) != 1 || history[0].MarketPrices["2:0"] != 400 || history[0].MarketObservedAt.Sub(start.Add(-30*time.Minute)).Abs() > time.Microsecond {
 		t.Fatalf("expected the most recent shared price before cutoff: %+v, %v", history, err)
 	}
-
+	second := match
+	second.ID = common.NewMatchID()
+	second.ExternalID = "no-market"
+	second.Maps = nil
+	later := finish.Add(10 * time.Minute)
+	second.FinishedAt = &later
+	if _, err := pg.NewCompetitionRepository(pool).SaveMatch(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	history, err = repository.OddsModelHistory(ctx, competition.GameCS2, start.Add(-time.Hour), finish.Add(time.Hour), true)
+	if err != nil || len(history) != 2 {
+		t.Fatalf("expected two matches, got %d: %v", len(history), err)
+	}
+	if history[0].ID != match.ID || history[0].MarketPrices["2:0"] != 400 || len(history[0].Maps) != 1 ||
+		history[1].ID != second.ID || history[1].MarketPrices != nil || !history[1].MarketObservedAt.IsZero() || len(history[1].Maps) != 0 {
+		t.Fatal("market or map data crossed match boundaries")
+	}
 }
 
 func TestCorrectedParticipantsRespectTrainingCutoff(t *testing.T) {
@@ -135,5 +151,37 @@ func TestCorrectedParticipantsRespectTrainingCutoff(t *testing.T) {
 				t.Error("corrected result missing or incorrectly timed")
 			}
 		})
+	}
+}
+
+func BenchmarkRuntimeOddsHistory(b *testing.B) {
+	pool, ctx, match := normalizationFixture(b)
+	_, err := pool.Exec(ctx, `
+ WITH seeded AS (
+ INSERT INTO esport_match(id,event_id,provider_id,external_id,status,series_kind,series_size,first_score,second_score,actual_started_at,finished_at,result_observed_at)
+ SELECT gen_random_uuid(),event_id,provider_id,'history-'||i,'FINISHED','BEST_OF',3,2,1,scheduled_at-interval '2 hours',scheduled_at-interval '1 hour',scheduled_at
+ FROM esport_match CROSS JOIN generate_series(1,3000) i WHERE id=$1 RETURNING id
+ ), teams AS (
+ INSERT INTO match_team(match_id,team_id,position)
+ SELECT s.id,t.team_id,t.position FROM seeded s CROSS JOIN match_team t WHERE t.match_id=$1
+ )
+ INSERT INTO match_map_score(match_id,position,name,first_score,second_score)
+ SELECT s.id,i,'Nuke',CASE WHEN i=2 THEN 10 ELSE 13 END,CASE WHEN i=2 THEN 13 ELSE 10 END
+ FROM seeded s CROSS JOIN generate_series(1,3) i`, match.ID.Value)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "ANALYZE esport_match; ANALYZE match_team; ANALYZE match_map_score"); err != nil {
+		b.Fatal(err)
+	}
+	repo := pg.NewOddsRepository(pool)
+	from, until := match.ScheduledAt.Add(-24*time.Hour), match.ScheduledAt.Add(time.Hour)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		history, err := repo.OddsModelHistory(ctx, competition.GameCS2, from, until, false)
+		if err != nil || len(history) != 3000 || len(history[0].Maps) != 3 {
+			b.Fatalf("history size %d, error %v", len(history), err)
+		}
 	}
 }
