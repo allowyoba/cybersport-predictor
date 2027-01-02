@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"cybersport-predictor/internal/domain/competition"
+	"cybersport-predictor/internal/domain/prediction"
 	"cybersport-predictor/internal/platform/common"
 )
 
@@ -104,6 +105,52 @@ func TestIncompleteFinalCannotEraseEarlierResult(t *testing.T) {
 				}
 			} else if got.Score != nil || len(got.Maps) != 0 || catalog.saves != 1 || len(catalog.queued) != 0 {
 				t.Fatal("reused score outside its original context")
+			}
+		})
+	}
+}
+
+func TestSnapshotPreservesConfirmedKickoff(t *testing.T) {
+	started := time.Now().UTC().Truncate(time.Microsecond)
+	corrected := started.Add(-time.Minute)
+	original := competition.Match{
+		ID: common.NewMatchID(), EventID: common.NewEventID(), ExternalID: "series", Status: competition.MatchFinished, ActualStartedAt: &started,
+		FirstTeam: &competition.Team{ID: common.NewTeamID(), ExternalID: "a"}, SecondTeam: &competition.Team{ID: common.NewTeamID(), ExternalID: "b"},
+		Format: competition.SeriesFormat{Kind: competition.BestOf, Size: 3}, Score: &competition.MatchScore{First: 2, Second: 1},
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*competition.Match, *competition.Match)
+		want   *time.Time
+		dirty  bool
+	}{
+		{"repeat", func(_, _ *competition.Match) {}, &started, false},
+		{"reversed", func(_, m *competition.Match) {
+			m.SecondTeam, m.FirstTeam = m.FirstTeam, m.SecondTeam
+			m.Score = &competition.MatchScore{First: 1, Second: 2}
+		}, &started, false},
+		{"running to finished", func(p, _ *competition.Match) { p.Status = competition.MatchRunning; p.Score = nil }, &started, true},
+		{"corrected score", func(_, m *competition.Match) { m.Score = &competition.MatchScore{First: 2} }, &started, true},
+		{"corrected kickoff", func(_, m *competition.Match) { m.ActualStartedAt = &corrected }, &corrected, true},
+		{"kickoff without score", func(_, m *competition.Match) { m.ActualStartedAt = &corrected; m.Score = nil }, &corrected, true},
+		{"replacement", func(_, m *competition.Match) {
+			m.FirstTeam = &competition.Team{ID: common.NewTeamID(), ExternalID: "c"}
+		}, nil, true},
+		{"other event", func(_, m *competition.Match) { m.EventID = common.NewEventID() }, nil, true},
+		{"other format", func(_, m *competition.Match) { m.Format.Size = 5 }, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous, incoming := original, original
+			incoming.ActualStartedAt = nil
+			tc.change(&previous, &incoming)
+			catalog := &finalSnapshotCatalog{fakeSyncCatalog: newFakeSyncCatalog()}
+			syncer := CompetitionSynchronization{Catalog: catalog}
+			got, _, err := syncer.saveReconciledMatch(t.Context(), &previous, incoming)
+			if err != nil || !sameOptionalTime(got.ActualStartedAt, tc.want) || got.Score == nil || len(catalog.queued) != 1 || catalog.queued[0] != tc.dirty {
+				t.Fatalf("kickoff matches=%t queued=%v err=%v", sameOptionalTime(got.ActualStartedAt, tc.want), catalog.queued, err)
+			}
+			if tc.want != nil && !voteCutoff(got, prediction.Poll{ClosesAt: started.Add(time.Hour)}).Equal(*tc.want) {
+				t.Fatal("vote cutoff moved")
 			}
 		})
 	}

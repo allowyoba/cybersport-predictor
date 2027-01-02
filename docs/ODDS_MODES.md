@@ -16,6 +16,12 @@ per tournament; a publication policy is frozen separately for each new poll.
 | 4 — SEPARATE | Publish the standard poll immediately; open a separate contest when the full quote is ready. | Independent selections, changeable until start, with fixed prices. Native poll votes remain unchanged. |
 | INSTANT | Publish immediately using only a complete local model quote at send time. No external lookup or second poll. | The same vote earns ordinary points and a separate net result of K − 1 for the exact score or −1 for a miss. Without a full quote only ordinary points apply. |
 
+For a running or finished series, a provider refresh without an actual start
+keeps the confirmed kickoff for the same match, event, format and teams.
+An explicit start correction on a finished series can trigger a recount
+even if the refresh omits the already confirmed final score. Replacements
+and new fixtures do not inherit that cutoff.
+
 SEPARATE keeps changes from migration 0155 onward. After a start-time correction,
 the last selection received strictly before both the poll deadline and actual start
 counts. A delayed Telegram retry keeps its original receipt time. Earlier choices

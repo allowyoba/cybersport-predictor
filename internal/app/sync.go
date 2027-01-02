@@ -960,7 +960,8 @@ func (s *CompetitionSynchronization) settleFinishedMatch(ctx context.Context, ma
 
 func (s *CompetitionSynchronization) saveMatchSnapshot(ctx context.Context, previous *competition.Match, incoming competition.Match) (competition.Match, error) {
 	err := inTransaction(ctx, s.RunTx, func(ctx context.Context) error {
-		if incompleteFinalRepeat(previous, incoming) || unchangedFinalSnapshot(previous, incoming) {
+		incoming = reconcileStartedSeries(previous, incoming)
+		if unchangedFinalSnapshot(previous, incoming) {
 			incoming = *previous
 		} else {
 			saved, err := s.Catalog.SaveMatch(ctx, incoming)

@@ -6,13 +6,25 @@ import (
 	"cybersport-predictor/internal/domain/competition"
 )
 
-// A partial repeat cannot amend the last confirmed result for the same fixture.
-func incompleteFinalRepeat(previous *competition.Match, incoming competition.Match) bool {
-	return previous != nil && previous.Status == competition.MatchFinished && incoming.Status == competition.MatchFinished &&
-		previous.Score != nil && previous.Format.IsFinalScore(*previous.Score) && incoming.Score == nil &&
-		previous.ID == incoming.ID && previous.EventID == incoming.EventID && previous.ExternalID == incoming.ExternalID &&
-		previous.Format == incoming.Format && sameProviderTeam(previous.FirstTeam, incoming.FirstTeam) &&
-		sameProviderTeam(previous.SecondTeam, incoming.SecondTeam)
+// Missing start times must not reopen the voting window for a live or finished series.
+func reconcileStartedSeries(previous *competition.Match, incoming competition.Match) competition.Match {
+	if previous == nil || (previous.Status != competition.MatchRunning && previous.Status != competition.MatchFinished) ||
+		(incoming.Status != competition.MatchRunning && incoming.Status != competition.MatchFinished) ||
+		!sameSeriesIdentity(*previous, incoming) || !sameProviderTeam(previous.FirstTeam, incoming.FirstTeam) ||
+		!sameProviderTeam(previous.SecondTeam, incoming.SecondTeam) {
+		return incoming
+	}
+	if incoming.ActualStartedAt == nil {
+		incoming.ActualStartedAt = previous.ActualStartedAt
+	}
+	if previous.Status == competition.MatchFinished && incoming.Status == competition.MatchFinished &&
+		previous.Score != nil && previous.Format.IsFinalScore(*previous.Score) && incoming.Score == nil {
+		// The provider can correct kickoff independently of the final score.
+		retained := *previous
+		retained.ActualStartedAt = incoming.ActualStartedAt
+		return retained
+	}
+	return incoming
 }
 
 func unchangedFinalSnapshot(previous *competition.Match, incoming competition.Match) bool {
@@ -26,9 +38,13 @@ func unchangedFinalSnapshot(previous *competition.Match, incoming competition.Ma
 		slices.Equal(previous.Maps, incoming.Maps) && slices.Equal(previous.Streams, incoming.Streams)
 }
 
-func sameFinalSnapshotMetadata(previous, incoming competition.Match) bool {
+func sameSeriesIdentity(previous, incoming competition.Match) bool {
 	return previous.ID == incoming.ID && previous.EventID == incoming.EventID && previous.ExternalID == incoming.ExternalID &&
-		previous.Format == incoming.Format && previous.Round == incoming.Round && sameOptionalString(previous.Stage, incoming.Stage) &&
+		previous.Format == incoming.Format
+}
+
+func sameFinalSnapshotMetadata(previous, incoming competition.Match) bool {
+	return sameSeriesIdentity(previous, incoming) && previous.Round == incoming.Round && sameOptionalString(previous.Stage, incoming.Stage) &&
 		sameOptionalString(previous.StageExternalID, incoming.StageExternalID) &&
 		sameOptionalTime(previous.ScheduledAt, incoming.ScheduledAt) &&
 		sameOptionalTime(previous.ActualStartedAt, incoming.ActualStartedAt) &&
