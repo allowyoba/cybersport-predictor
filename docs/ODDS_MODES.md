@@ -173,6 +173,34 @@ It does not close an existing poll or restore chat settings. Restore the origina
 subscription and settings separately. Ordinary subscriptions have both fields
 unset. Explicitly subscribing again clears the limit.
 
+### Read-only reconciliation of one pilot poll
+
+`go run ./cmd/pilot-audit` writes a single SELECT to stdout. It opens no
+connection. In a trusted PostgreSQL session, begin a read-only transaction,
+set a short local statement timeout, and set the transaction-local
+`pilot.poll_id` to the UUID of one verified match poll. Resolve it inside
+the database. Keep identifiers out of command arguments, logs and reports.
+Run the generated SELECT and roll back. An unset scope returns no rows.
+
+The report checks SERIES with INSTANT for BO1/3/5 and fixed two-map series.
+Compare the deployed version with the source used to generate the query.
+The odds calculation uses the source revision's leaderboard query. An
+older running version may differ. Check the visible tables independently.
+
+* Require publication before cutoff, closure, the expected mode, complete
+  frozen prices, a final result, a settlement revision and no pending work.
+* Require real votes, matching stake count, and zero revision, points and
+  profit errors. Null means a check was unavailable. Revisions apply only
+  to bot-managed deadlines. Compare the group ranking setting separately.
+* Check `ai_timely` separately. It requires a forecast and registration before
+  kickoff and poll closure. The query never returns the predicted score.
+* Review result receipts against corrections. Multiple receipts may reflect
+  corrections or duplicates. Receipt absence cannot prove non-delivery.
+  Verify the Telegram messages and absence of duplicate sends independently.
+
+No field alone establishes pilot acceptance. The query neither repairs data
+nor contacts Telegram or a provider.
+
 ## Points scale overrides in Telegram
 
 In private group administration, open the points scale and select an enabled
