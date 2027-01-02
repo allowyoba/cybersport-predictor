@@ -13,6 +13,7 @@ import (
 	"cybersport-predictor/internal/domain/prediction"
 	"cybersport-predictor/internal/domain/scoring"
 	"cybersport-predictor/internal/platform/common"
+	"encoding/json"
 	"errors"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"io"
@@ -843,6 +844,37 @@ func TestDualStandingsCorrectResultWithoutChargingMissingOutcome(t *testing.T) {
 	settlement := app.NewResultSettlementService(polls, scores, pg.NewSettlementRepository(pool), scoring.NewService(polls, scores, clock), pg.NewOutbox(pool), clock, tx)
 	m.Status = competition.MatchFinished
 	m.ActualStartedAt = &start
+	audit := func(votes, stakes, revision, pointErrors, profitErrors int) {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err = tx.Exec(ctx, "SELECT set_config('pilot.poll_id',$1,true)", p.ID.Value.String()); err != nil {
+			t.Fatal(err)
+		}
+		var raw []byte
+		if err = tx.QueryRow(ctx, pg.PilotAuditSQL).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Votes, Stakes int
+			Revision      int  `json:"settled_revision"`
+			Points        *int `json:"points_errors"`
+			Profit        *int `json:"profit_errors"`
+			Frozen        bool `json:"frozen_line"`
+			Dual          bool `json:"series_instant"`
+		}
+		if err = json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(err)
+		}
+		checkCount := func(n *int, want int) bool { return n == nil && want < 0 || n != nil && *n == want }
+		if result.Votes != votes || result.Stakes != stakes || result.Revision != revision || !result.Dual || !checkCount(result.Points, pointErrors) || !checkCount(result.Profit, profitErrors) || result.Frozen != (profitErrors >= 0 || revision == 0) {
+			t.Fatalf("audit mismatch %s", raw)
+		}
+	}
+	audit(1, 0, 0, -1, -1)
 	check := func(revision, first, second, points, profit int) {
 		t.Helper()
 		m.Score = &competition.MatchScore{First: first, Second: second}
@@ -854,6 +886,7 @@ func TestDualStandingsCorrectResultWithoutChargingMissingOutcome(t *testing.T) {
 				t.Fatalf("revision %d handled=%d want=%d err=%v", revision, n, expected, err)
 			}
 		}
+		audit(1, 1, revision, 0, 0)
 		board, err := scores.Leaderboard(ctx, id, scoring.ForEvent(event.ID))
 		if err != nil || len(board) != 1 || board[0].Points != points || board[0].Predictions != 1 {
 			t.Fatalf("revision %d points: %+v %v", revision, board, err)
@@ -914,7 +947,11 @@ func TestDualStandingsCorrectResultWithoutChargingMissingOutcome(t *testing.T) {
 			}
 		})
 	}
+	run("UPDATE score_award SET kind='OUTCOME',points=1 WHERE poll_id=$1", p.ID.Value)
+	audit(1, 1, 4, 1, 1)
+	run("UPDATE score_award SET kind='EXACT_SCORE',points=3 WHERE poll_id=$1", p.ID.Value)
 	run("UPDATE poll_option SET first_score=5 WHERE poll_id=$1 AND option_index=1", p.ID.Value)
+	audit(1, 0, 4, 0, -1)
 	if board, err := odds.OddsLeaderboard(ctx, id, event.ID); err != nil || len(board) != 0 {
 		t.Fatal("invalid series line counted", err)
 	}
